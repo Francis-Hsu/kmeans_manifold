@@ -1,0 +1,385 @@
+import collections
+import time
+
+import scipy.sparse as sps
+
+import jax
+import jax.numpy as jnp
+
+from pymanopt.tools import printer
+
+from src.kmeans_utilities import svec, symbasis, spcomms
+
+import warnings
+warnings.filterwarnings("ignore", category=sps.linalg.MatrixRankWarning)
+
+
+class KmeansTR():
+    def __init__(
+        self,
+        retraction,
+        max_iterations: int = 1000,
+        min_gradient_norm: float = 1e-6,
+        verbosity: int = 2,
+        log_verbosity: int = 0
+    ):
+        self._retraction = retraction
+
+        self._max_iterations = max_iterations
+        self._min_gradient_norm = min_gradient_norm
+        self._verbosity = verbosity
+        self._log_verbosity = log_verbosity
+        self._log = None
+
+    def run(
+        self,
+        data,
+        rank,
+        clusters,
+        beta=0.1,
+        kappa=(2., 5.),
+        mu=1.0,
+        initial_point=None,
+        maxinner=None
+    ):
+        # get Kmean parameters
+        n, d = data.shape
+        r = rank
+
+        # store parameters for later use
+        self._n = n
+        self._n_root = n ** 0.5
+        self._r = r
+        self._d = d
+        self._K = clusters
+        self._n_q_const = r * (r + 1) // 2
+        self._n_const = int((d + 1) * (r - 1) + self._n_q_const + 1)
+
+        # number of variables
+        self.v_size = n * (r - 1)
+        self.r_size = d * (r - 1)
+        self.q_size = r * r
+
+        # hyperparameters
+        self._beta = beta
+        self._kappa = kappa
+        self._mu = mu
+
+        # auxiliary matrices
+        self._D = data.T
+        row = jnp.arange(r - 1)
+        col = row + 1
+        self.E = sps.csr_array((jnp.ones(r - 1, dtype=jnp.int8), (row, col)),
+                               shape=(r - 1, r))
+        self.I_n = sps.eye_array(n)
+        self.I_r = sps.eye_array(r)
+        self.I_n_r1 = sps.eye_array(n * (r - 1))
+        self.I_d_r1 = sps.eye_array(d * (r - 1))
+        self.K_n_r1 = spcomms(n, r - 1)
+        self.K_n_r = spcomms(n, r)
+        self._symbasis = 2. * symbasis(self._r).T
+
+        # Jacobian building blocks
+        I_r1 = jnp.eye(r - 1)
+        self.J1r = jnp.zeros((1, self.r_size))
+        self.J2r = jnp.zeros((r - 1, self.r_size))
+        self.J4r = jnp.zeros((self._n_q_const, self.r_size))
+        self.J1q = jnp.zeros((1, self.q_size))
+        self.J2q = jnp.zeros((r - 1, self.q_size))
+        self.J3q = jnp.zeros((self.r_size, self.q_size))
+        self.J2v = jnp.kron(I_r1, jnp.ones((1, n))) @ self.K_n_r1.T
+        self.J3v = jnp.kron(I_r1, self._D) @ self.K_n_r1.T
+        self.J4v = jnp.zeros((self._n_q_const, self.v_size))
+
+        # autodiff Hessian for the orthogonality constraint
+        self._cost = self._create_cost()
+        self._saddle_point_jacobian = jax.jit(
+            jax.jacrev(self._saddle_point_cost))
+        self._orthogonal_hess = self._set_orthogonal_hess()
+
+        if maxinner is None:
+            maxinner = n
+
+        # V, Q, R variables
+        X = initial_point
+        R = self._D @ X[0]
+
+        # Initializations
+        start_time = time.time()
+
+        # Number of outer (TR) iterations. The semantic is that `iteration`
+        # counts the number of iterations fully executed so far.
+        iteration = 0
+
+        # Initialize solution and companion measures: f(x)
+        fX = self._cost(X[0], X[1])
+
+        # ** Display:
+        if self._verbosity == 1:
+            print("Optimizing...")
+        if self._verbosity >= 2:
+            iteration_format_length = int(jnp.log10(self._max_iterations)) + 1
+            column_printer = printer.ColumnPrinter(
+                columns=[
+                    ("Iteration", f"{iteration_format_length}d"),
+                    ("Inner", "5d"),
+                    ("beta", "9.2f"),
+                    ("Cost", "+.6e"),
+                    ("Gradient norm", ".6e"),
+                ]
+            )
+        else:
+            column_printer = printer.VoidPrinter()
+
+        column_printer.print_header()
+
+        self._initialize_log()
+        beta_curr = self._beta
+        while True:
+            iteration += 1
+
+            # *************************
+            # ** Solve QP Subproblem **
+            # *************************
+            X_prop, fX_prop, norm_grad, beta, numit = self._lagrangian_sub_problem(
+                X,
+                R,
+                beta_curr,
+                self._kappa,
+                fX,
+                maxinner
+            )
+
+            beta_curr = beta
+
+            # Check if the update failed
+            model_decreased = fX_prop < fX
+            if not model_decreased:
+                print("model did not decrease")
+                return {
+                    "time": time.time() - start_time,
+                    "log": self._log,
+                    "point": X_prop,
+                    "cost": fX,
+                    "gradient_norm": norm_grad,
+                    "iterations": iteration
+                }
+            else:
+                X = X_prop
+                R = self._D @ X_prop[0]  # !!
+                fX = fX_prop
+
+            # ** Display:
+            column_printer.print_row([iteration, numit, beta, fX, norm_grad])
+
+            self._add_log_entry(
+                iteration=iteration,
+                cost=fX,
+                gradient_norm=norm_grad,
+                num_inner=numit,
+                beta=beta
+            )
+
+            # ** CHECK STOPPING criteria
+            run_time = time.time() - start_time
+            stopping_criterion = None
+            if iteration >= self._max_iterations:
+                stopping_criterion = (
+                    "Terminated - max iterations reached after "
+                    f"{run_time:.2f} seconds."
+                )
+            elif norm_grad < self._min_gradient_norm:
+                stopping_criterion = (
+                    f"Terminated - min grad norm reached after {iteration} "
+                    f"iterations, {run_time:.2f} seconds."
+                )
+
+            if stopping_criterion:
+                if self._verbosity >= 1:
+                    print(stopping_criterion)
+                    print("")
+                break
+
+        opt_res = {
+            "time": time.time() - start_time,
+            "log": self._log,
+            "point": X,
+            "cost": fX,
+            "gradient_norm": norm_grad,
+            "iterations": iteration
+        }
+        return opt_res
+
+    def _create_cost(self):
+        @jax.jit
+        def _cost(V, Q):
+            U = V @ Q[1:, :] + Q[0, :] / (self._n ** 0.5)
+
+            F1 = -((self._D @ V) ** 2.).sum()
+            F2 = -self._mu * jnp.log(U).sum()
+
+            return F1 + F2
+
+        return _cost
+
+    @jax.jit
+    def _saddle_point_cost(self, x):
+        n = self._n
+        r = self._r
+
+        v_mat, r_mat, q_mat = self._reconstruct_mat(x)
+
+        f1 = -jnp.linalg.norm(r_mat) ** 2.
+        f2 = -self._mu * jnp.log(v_mat @ q_mat[1:, :] +
+                                 q_mat[0, :] / (n ** 0.5)).sum()
+
+        g1 = jnp.linalg.norm(v_mat)[None] ** 2. - (self._K - 1)
+        g2 = v_mat.sum(0)
+        g3 = (self._D @ v_mat - r_mat).flatten('F')
+        g4 = svec((q_mat.T @ q_mat).at[jnp.diag_indices(r)].subtract(1))
+
+        return f1 + f2, jnp.concatenate([g1, g2, g3, g4])
+
+    def _saddle_point_jacobian_and_hess(self, V, Q):
+        """
+        Sparse Jacobian and Hessian of the saddle point problem
+        """
+        Qhat = Q[1:, :]
+        Vhat = jnp.pad(V, ((0, 0), (1, 0)), constant_values=1. / self._n_root)
+
+        U = V @ Qhat + Q[0, :] / self._n_root
+        U1 = jnp.power(U, -1)
+        dvU2 = sps.diags_array(jnp.power(U, -2).ravel('F').tolist(), offsets=0)
+
+        QU1 = self._mu * Q[1:, :] @ U1.T
+        VU1 = self._mu * jnp.vstack((U1.sum(axis=0) / self._n_root, V.T @ U1))
+
+        J1v = 2. * V.flatten()
+        J4q = self._symbasis @ jnp.kron(jnp.eye(self._r), Q.T)
+
+        QI = sps.kron(Qhat, self.I_n)
+        IV = sps.kron(self.I_r, Vhat)
+
+        hV = self._mu * self.K_n_r1 @ QI @ dvU2 @ QI.T @ self.K_n_r1.T
+
+        hQ = dvU2 @ sps.kron(self.I_r, Vhat)
+        hQ = self._mu * sps.kron(self.I_r, Vhat.T) @ hQ
+
+        hQV = self._mu * sps.kron(-U1, self.E)
+        hQV += self._mu * sps.kron(self.I_n, Qhat) @ self.K_n_r @ dvU2 @ IV
+
+        return (QU1, VU1), (J1v, J4q), (hV, hQ, hQV)
+
+    def _set_orthogonal_hess(self):
+        """
+        Hessian of the orthogonality constraint
+        """
+        @jax.jit
+        def _orthogonal_grad(q):
+            q_mat = q.reshape(self._r, self._r).T
+
+            return self._symbasis @ jnp.kron(jnp.eye(self._r), q_mat.T)
+
+        return jax.jacrev(_orthogonal_grad)
+
+    def _lagrangian_sub_problem(
+        self, X, R, beta, kappa, fx_curr, maxinner
+    ):
+
+        # compute gradient/Jacobian
+        g, J, H = self._saddle_point_jacobian_and_hess(X[0], X[1])
+        d = -jnp.concatenate((g[0].flatten('F'),
+                              2. * R.flatten('F'),
+                              g[1].flatten('F')))
+        D = jnp.block([[J[0], self.J1r, self.J1q],
+                       [self.J2v, self.J2r, self.J2q],
+                       [self.J3v, -jnp.eye(self.r_size), self.J3q],
+                       [self.J4v, self.J4r, J[1]]])
+
+        # solve for the Lagrangian multipliers
+        lam, norm_grad = jnp.linalg.lstsq(D.T, -d)[0:2]
+        norm_grad = norm_grad.item() ** 0.5
+
+        # compute linear coeff
+        G = D.T.dot(lam) + d
+
+        # compute cost Hessian
+        hV, hQ, hQV = H
+
+        # adding Hessian from constraints
+        hOrth = self._orthogonal_hess(X[1].flatten('F'))
+        hOrth = sps.csr_array(jnp.einsum(
+            'i, ijk->jk', lam[-self._n_q_const:], hOrth))
+        hV = hV + lam[0] * 2. * self.I_n_r1
+        hQ = hQ + hOrth
+
+        H = sps.block_array([[hV, None, hQV],
+                             [None, -2 * self.I_d_r1, None],
+                             [hQV.T, None, hQ]]).tocsc()
+        H_diag = H.diagonal().copy()
+
+        for j in range(int(maxinner)):
+            H.setdiag(H_diag + beta)
+
+            # solve QP
+            try:
+                S = sps.linalg.spsolve(H, D.T)
+            except:
+                beta *= kappa[1]
+                continue
+
+            S = D @ S
+            y = D @ sps.linalg.spsolve(H, G)
+            y = -jnp.linalg.solve(S, y)
+            x_prop = -sps.linalg.spsolve(H, G + D.T @ y)
+
+            # retract solution proposal
+            V_prop, _, Q_prop = self._reconstruct_mat(x_prop)
+            V_prop, Q_prop = self._retraction(X, (V_prop, Q_prop))
+
+            # check new solution
+            fX_prop = self._cost(V_prop, Q_prop)
+            if fX_prop > fx_curr or jnp.isnan(fX_prop):
+                beta *= kappa[1]
+            else:
+                beta /= kappa[0]
+                break
+
+        X_prop = (V_prop, Q_prop)
+
+        return X_prop, fX_prop, norm_grad, beta, j + 1
+
+    def _reconstruct_mat(self, x):
+        v_size = self.v_size
+        r_size = self.r_size
+        q_size = self.q_size
+
+        v_mat = x[0:v_size].reshape(self._n, self._r - 1)
+        r_mat = x[v_size:(v_size + r_size)].reshape(self._d,
+                                                    self._r - 1, order='F')
+        q_mat = x[(v_size + r_size):(v_size + r_size + q_size)
+                  ].reshape(self._r, self._r, order='F')
+
+        return v_mat, r_mat, q_mat
+
+    def _initialize_log(self):
+        self._log = {
+            "optimizer": str(self),
+            "stopping_criteria": {
+                "max_iterations": self._max_iterations,
+                "min_gradient_norm": self._min_gradient_norm
+            },
+            "iterations": collections.defaultdict(list)
+            if self._log_verbosity >= 1
+            else None,
+        }
+
+    def _add_log_entry(self, *, iteration, cost, **kwargs):
+        if self._log_verbosity <= 0:
+            return
+        self._log["iterations"]["time"].append(time.time())
+        self._log["iterations"]["iteration"].append(iteration)
+        # self._log["iterations"]["point"].append(point)
+        self._log["iterations"]["cost"].append(cost)
+        for key, value in kwargs.items():
+            self._log["iterations"][key].append(value)
