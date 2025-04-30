@@ -8,7 +8,7 @@ import jax.numpy as jnp
 
 from pymanopt.tools import printer
 
-from src.kmeans_utilities import svec, symbasis, spcomms
+from src.kmeans_utilities import svec, symbasis, comms_invperm, coo_perm_col, coo_perm_both
 
 import warnings
 warnings.filterwarnings("ignore", category=sps.linalg.MatrixRankWarning)
@@ -76,20 +76,22 @@ class KmeansTRCubic():
         self.I_r = sps.eye_array(r)
         self.I_n_r1 = sps.eye_array(n * (r - 1))
         self.I_d_r1 = sps.eye_array(d * (r - 1))
-        self.K_n_r1 = spcomms(n, r - 1)
-        self.K_n_r = spcomms(n, r)
+        self.perm_n_r1 = comms_invperm(n, r - 1)
+        self.perm_r_n = comms_invperm(r, n)
         self._symbasis = 2. * symbasis(self._r).T
 
         # Jacobian building blocks
         I_r1 = jnp.eye(r - 1)
+        perm_r1_n = comms_invperm(r - 1, n)
         self.J1r = jnp.zeros((1, self.r_size))
         self.J2r = jnp.zeros((r - 1, self.r_size))
+        self.J3r = -jnp.eye(self.r_size)
         self.J4r = jnp.zeros((self._n_q_const, self.r_size))
         self.J1q = jnp.zeros((1, self.q_size))
         self.J2q = jnp.zeros((r - 1, self.q_size))
         self.J3q = jnp.zeros((self.r_size, self.q_size))
-        self.J2v = jnp.kron(I_r1, jnp.ones((1, n))) @ self.K_n_r1.T
-        self.J3v = jnp.kron(I_r1, self._D) @ self.K_n_r1.T
+        self.J2v = jnp.kron(I_r1, jnp.ones((1, n)))[:, perm_r1_n]
+        self.J3v = jnp.kron(I_r1, self._D)[:, perm_r1_n]
         self.J4v = jnp.zeros((self._n_q_const, self.v_size))
 
         # autodiff Hessian for the orthogonality constraint
@@ -105,7 +107,10 @@ class KmeansTRCubic():
         X = initial_point
         R = self._D @ X[0]
 
-        # Initializations
+        ## Initializations ##
+        # compute the Hessian of the orthogonality constraint
+        self.hOrth = self._orthogonal_hess(X[1].flatten('F'))
+
         start_time = time.time()
 
         # Number of outer (TR) iterations. The semantic is that `iteration`
@@ -129,6 +134,7 @@ class KmeansTRCubic():
                     ("rho", "9.2f"),
                     ("Cost", "+.6e"),
                     ("Gradient norm", ".6e"),
+                    ("Note               ", ""),
                 ]
             )
         else:
@@ -137,6 +143,7 @@ class KmeansTRCubic():
         column_printer.print_header()
 
         self._initialize_log()
+        note_msg = ''
         # beta_curr = self._beta
         while True:
             iteration += 1
@@ -150,8 +157,7 @@ class KmeansTRCubic():
                 maxinner
             )
             if jnp.isnan(fX_prop):
-                if self._verbosity >= 1:
-                    print("infeasible solution")
+                note_msg = "infeasible solution encountered"
                 self._sigma *= gamma[1]
                 continue
 
@@ -159,8 +165,9 @@ class KmeansTRCubic():
             rho_curr = (fX - fX_prop) / (m_curr)
             model_decreased = rho_curr > eta[0]
             if not model_decreased:
-                if self._verbosity >= 1:
-                    print("unsuccessful iteration")
+                note_msg = "unsuccessful iteration"
+                if self._verbosity == 1:
+                    print(note_msg)
                 self._sigma *= gamma[1]
                 if rho_curr < -100:
                     opt_res = {
@@ -180,11 +187,11 @@ class KmeansTRCubic():
                 if rho_curr > eta[1]:
                     self._sigma /= gamma[0]
 
-            # print("sigma:", self._sigma)
-
             # ** Display:
-            column_printer.print_row(
-                [iteration, numit, beta, self._sigma, rho_curr, fX, norm_grad])
+            column_printer.print_row([iteration, numit, beta,
+                                      self._sigma, rho_curr,
+                                      fX, norm_grad, note_msg])
+            note_msg = ''
 
             self._add_log_entry(
                 iteration=iteration,
@@ -276,13 +283,14 @@ class KmeansTRCubic():
         QI = sps.kron(Qhat, self.I_n)
         IV = sps.kron(self.I_r, Vhat)
 
-        hV = self._mu * self.K_n_r1 @ QI @ dvU2 @ QI.T @ self.K_n_r1.T
+        hV = self._mu * \
+            coo_perm_both((QI @ dvU2 @ QI.T).tocoo(), self.perm_n_r1)
 
-        hQ = dvU2 @ sps.kron(self.I_r, Vhat)
-        hQ = self._mu * sps.kron(self.I_r, Vhat.T) @ hQ
+        hQ = self._mu * \
+            sps.kron(self.I_r, Vhat.T) @ dvU2 @ sps.kron(self.I_r, Vhat)
 
-        hQV = self._mu * sps.kron(-U1, self.E)
-        hQV += self._mu * sps.kron(self.I_n, Qhat) @ self.K_n_r @ dvU2 @ IV
+        hQV = self._mu * (sps.kron(-U1, self.E) + coo_perm_col(
+            sps.kron(self.I_n, Qhat, 'coo'), self.perm_r_n) @ dvU2 @ IV)
 
         return (QU1, VU1), (J1v, J4q), (hV, hQ, hQV)
 
@@ -300,21 +308,15 @@ class KmeansTRCubic():
     def _lagrangian_sub_problem(
         self, X, R, maxinner
     ):
-        x = jnp.concatenate([
-            X[0].flatten(),
-            R.flatten('F'),
-            X[1].flatten('F')
-        ])
-
         # compute gradient/Jacobian
         g, J, H = self._saddle_point_jacobian_and_hess(X[0], X[1])
-        d = -jnp.concatenate((g[0].flatten('F'),
-                              2. * R.flatten('F'),
+        d = -jnp.concatenate((2. * R.flatten('F'),
+                              g[0].flatten('F'),
                               g[1].flatten('F')))
-        D = jnp.block([[J[0], self.J1r, self.J1q],
-                       [self.J2v, self.J2r, self.J2q],
-                       [self.J3v, -jnp.eye(self.r_size), self.J3q],
-                       [self.J4v, self.J4r, J[1]]])
+        D = jnp.block([[self.J1r, J[0], self.J1q],
+                       [self.J2r, self.J2v, self.J2q],
+                       [self.J3r, self.J3v, self.J3q],
+                       [self.J4r, self.J4v, J[1]]])
 
         # solve for the Lagrangian multipliers
         lam, norm_grad = jnp.linalg.lstsq(D.T, -d)[0:2]
@@ -327,15 +329,14 @@ class KmeansTRCubic():
         hV, hQ, hQV = H
 
         # adding Hessian from constraints
-        hOrth = self._orthogonal_hess(X[1].flatten('F'))
         hOrth = sps.csr_array(jnp.einsum(
-            'i, ijk->jk', lam[-self._n_q_const:], hOrth))
+            'i, ijk->jk', lam[-self._n_q_const:], self.hOrth))
         hV = hV + lam[0] * 2. * self.I_n_r1
         hQ = hQ + hOrth
 
-        H = sps.block_array([[hV, None, hQV],
-                             [None, -2 * self.I_d_r1, None],
-                             [hQV.T, None, hQ]]).tocsc()
+        H = sps.block_array([[-2 * self.I_d_r1, None, None],
+                             [None, hV, hQV],
+                             [None, hQV.T, hQ]], format='csc')
         H_diag = H.diagonal().copy()
 
         lb = 1
@@ -386,7 +387,7 @@ class KmeansTRCubic():
         m_k -= G.dot(x_prop)
 
         # retract solution proposal
-        V_prop, _, Q_prop = self._reconstruct_mat(x_prop)
+        _, V_prop, Q_prop = self._reconstruct_mat(x_prop)
         V_prop, Q_prop = self._retraction(X, (V_prop, Q_prop))
 
         # check feasibility
@@ -401,17 +402,16 @@ class KmeansTRCubic():
         return X_prop, fX_prop, norm_grad, m_k, beta, j + 1
 
     def _reconstruct_mat(self, x):
-        v_size = self.v_size
         r_size = self.r_size
+        v_size = self.v_size
         q_size = self.q_size
 
-        v_mat = x[0:v_size].reshape(self._n, self._r - 1)
-        r_mat = x[v_size:(v_size + r_size)].reshape(self._d,
-                                                    self._r - 1, order='F')
-        q_mat = x[(v_size + r_size):(v_size + r_size + q_size)
+        r_mat = x[0:r_size].reshape(self._d, self._r - 1, order='F')
+        v_mat = x[r_size:(r_size + v_size)].reshape(self._n, self._r - 1)
+        q_mat = x[(r_size + v_size):(r_size + v_size + q_size)
                   ].reshape(self._r, self._r, order='F')
 
-        return v_mat, r_mat, q_mat
+        return r_mat, v_mat, q_mat
 
     def _initialize_log(self):
         self._log = {

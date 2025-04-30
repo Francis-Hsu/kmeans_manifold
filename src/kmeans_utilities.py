@@ -82,6 +82,34 @@ def spcomms(m, n):
     return K
 
 
+def comms_invperm(m, n):
+    """
+    Returns the inverse permutation slot of commutation matrix K(m, n)
+    """
+    inv_perm = jnp.arange(m * n).reshape((n, m), order='F').ravel()
+
+    return inv_perm
+
+
+def coo_perm_col(A, perm):
+    """
+    Permute the columns of a sparse COO array
+    """
+    A_perm = sps.coo_matrix((A.data, (A.row, perm[A.col])), shape=A.shape)
+
+    return A_perm
+
+
+def coo_perm_both(A, perm):
+    """
+    Permute the rows and columns of a sparse COO array
+    """
+    A_perm = sps.coo_matrix(
+        (A.data, (perm[A.row], perm[A.col])), shape=A.shape)
+
+    return A_perm
+
+
 def error_rate_perm(unique_label, pred_label, true_label):
     n = true_label.size
     label_perm = []
