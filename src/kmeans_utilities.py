@@ -91,6 +91,29 @@ def comms_invperm(m, n):
     return inv_perm
 
 
+def orthogonal_hess(r):
+    I = jnp.eye(r)
+    sqrt2 = 2 ** 0.5
+
+    row_idx = []
+    col_idx = []
+    svec_factor = []
+    for i in range(r):
+        for j in range(i, r):
+            row_idx.append(i)
+            col_idx.append(j)
+
+            if i == j:
+                svec_factor.append(1)
+            else:
+                svec_factor.append(sqrt2)
+
+    EE = jnp.einsum('ij, ik->ijk', I[row_idx, :], I[:, col_idx].T)
+    EE *= jnp.array(svec_factor)[:, None, None]
+
+    return jnp.kron(EE, I) + jnp.kron(EE.transpose(0, 2, 1), I)
+
+
 def coo_perm_col(A, perm):
     """
     Permute the columns of a sparse COO array

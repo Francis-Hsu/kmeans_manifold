@@ -1,5 +1,6 @@
 import collections
 import time
+from functools import partial
 
 import scipy.sparse as sps
 
@@ -7,8 +8,7 @@ import jax
 import jax.numpy as jnp
 
 from pymanopt.tools import printer
-
-from src.kmeans_utilities import svec, symbasis, comms_invperm, coo_perm_col, coo_perm_both
+from src.kmeans_utilities import symbasis, comms_invperm, coo_perm_col, orthogonal_hess
 
 import warnings
 warnings.filterwarnings("ignore", category=sps.linalg.MatrixRankWarning)
@@ -17,14 +17,11 @@ warnings.filterwarnings("ignore", category=sps.linalg.MatrixRankWarning)
 class KmeansTR():
     def __init__(
         self,
-        retraction,
         max_iterations: int = 1000,
         min_gradient_norm: float = 1e-6,
         verbosity: int = 2,
         log_verbosity: int = 0
     ):
-        self._retraction = retraction
-
         self._max_iterations = max_iterations
         self._min_gradient_norm = min_gradient_norm
         self._verbosity = verbosity
@@ -37,7 +34,7 @@ class KmeansTR():
         rank,
         clusters,
         beta=0.1,
-        kappa=(2., 5.),
+        kappa=(2.0, 1.5),
         mu=1.0,
         initial_point=None,
         maxinner=None
@@ -51,7 +48,7 @@ class KmeansTR():
         self._n_root = n ** 0.5
         self._r = r
         self._d = d
-        self._K = clusters
+        self._sqrtK1 = (clusters - 1) ** 0.5
         self._n_q_const = r * (r + 1) // 2
         self._n_const = int((d + 1) * (r - 1) + self._n_q_const + 1)
 
@@ -78,6 +75,7 @@ class KmeansTR():
         self.perm_n_r1 = comms_invperm(n, r - 1)
         self.perm_r_n = comms_invperm(r, n)
         self._symbasis = 2. * symbasis(self._r).T
+        self.hOrth = orthogonal_hess(r)
 
         # Jacobian building blocks
         I_r1 = jnp.eye(r - 1)
@@ -93,23 +91,17 @@ class KmeansTR():
         self.J3v = jnp.kron(I_r1, self._D)[:, perm_r1_n]
         self.J4v = jnp.zeros((self._n_q_const, self.v_size))
 
-        # autodiff Hessian for the orthogonality constraint
+        # create cost function
         self._cost = self._create_cost()
-        self._saddle_point_jacobian = jax.jit(
-            jax.jacrev(self._saddle_point_cost))
-        self._orthogonal_hess = self._set_orthogonal_hess()
 
         if maxinner is None:
-            maxinner = n
+            maxinner = int(n // r)
 
         # V, Q, R variables
         X = initial_point
         R = self._D @ X[0]
 
         ## Initializations ##
-        # compute the Hessian of the orthogonality constraint
-        self.hOrth = self._orthogonal_hess(X[1].flatten('F'))
-
         start_time = time.time()
 
         # Number of outer (TR) iterations. The semantic is that `iteration`
@@ -143,9 +135,9 @@ class KmeansTR():
         while True:
             iteration += 1
 
-            # *************************
-            # ** Solve QP Subproblem **
-            # *************************
+            # **********************
+            # ** Solve Subproblem **
+            # **********************
             X_prop, fX_prop, norm_grad, beta, numit = self._lagrangian_sub_problem(
                 X,
                 R,
@@ -168,10 +160,12 @@ class KmeansTR():
                 beta=beta
             )
 
-            # Check if the update failed
+            # Check if the update had failed
             model_decreased = fX_prop < fX
             if not model_decreased:
-                print("model did not decrease")
+                print("model did not decrease, stopped after "
+                      f"{time.time() - start_time:.2f} seconds."
+                      )
                 return {
                     "time": time.time() - start_time,
                     "log": self._log,
@@ -227,34 +221,36 @@ class KmeansTR():
 
         return _cost
 
-    @jax.jit
-    def _saddle_point_cost(self, x):
-        n = self._n
-        r = self._r
+    @partial(jax.jit, static_argnums=(0, ))
+    def _retraction(self, X, U):
+        # retract V
+        V = X[0] + U[0]
+        V = self._sqrtK1 * V / jnp.linalg.norm(V, 'fro')
 
-        v_mat, r_mat, q_mat = self._reconstruct_mat(x)
+        # retract Q
+        # qr implementation from MANOPT
+        Q = X[1] + U[1]
+        q, r = jnp.linalg.qr(Q)
 
-        f1 = -jnp.linalg.norm(r_mat) ** 2.
-        f2 = -self._mu * jnp.log(v_mat @ q_mat[1:, :] +
-                                 q_mat[0, :] / (n ** 0.5)).sum()
+        # Compute signs or unit-modulus phase of entries of diagonal of r.
+        s = jnp.diagonal(r).copy()
+        s = jnp.where(s == 0, 1, s)
+        s = s / jnp.abs(s)
 
-        g1 = jnp.linalg.norm(v_mat)[None] ** 2. - (self._K - 1)
-        g2 = v_mat.sum(0)
-        g3 = (self._D @ v_mat - r_mat).flatten('F')
-        g4 = svec((q_mat.T @ q_mat).at[jnp.diag_indices(r)].subtract(1))
+        s = jnp.expand_dims(s, axis=-1)
+        Q = q * s.T
 
-        return f1 + f2, jnp.concatenate([g1, g2, g3, g4])
+        return (V, Q)
 
-    def _saddle_point_jacobian_and_hess(self, V, Q):
+    @partial(jax.jit, static_argnums=(0, ))
+    def _saddle_point_jacobian(self, V, Q):
         """
-        Sparse Jacobian and Hessian of the saddle point problem
+        Jacobian of the saddle point problem
         """
         Qhat = Q[1:, :]
-        Vhat = jnp.pad(V, ((0, 0), (1, 0)), constant_values=1. / self._n_root)
 
         U = V @ Qhat + Q[0, :] / self._n_root
         U1 = jnp.power(U, -1)
-        dvU2 = sps.diags_array(jnp.power(U, -2).ravel('F').tolist(), offsets=0)
 
         QU1 = self._mu * Q[1:, :] @ U1.T
         VU1 = self._mu * jnp.vstack((U1.sum(axis=0) / self._n_root, V.T @ U1))
@@ -262,38 +258,37 @@ class KmeansTR():
         J1v = 2. * V.flatten()
         J4q = self._symbasis @ jnp.kron(jnp.eye(self._r), Q.T)
 
-        QI = sps.kron(Qhat, self.I_n)
+        U2 = jnp.power(U.ravel('F'), -2)
+
+        return (QU1, VU1), (J1v, J4q), (U1, U2)
+
+    def _saddle_point_hessian(self, V, Q, Aux):
+        """
+        Sparse Hessian of the saddle point problem
+        """
+        Qhat = Q[1:, :]
+        Vhat = jnp.pad(V, ((0, 0), (1, 0)), constant_values=1. / self._n_root)
+
+        U1, U2 = Aux
+        dvU2 = sps.diags_array(U2.tolist(), offsets=0)
+
+        QI = coo_perm_col(sps.kron(Qhat.T, self.I_n), self.perm_n_r1)
         IV = sps.kron(self.I_r, Vhat)
 
-        hV = self._mu * \
-            coo_perm_both((QI @ dvU2 @ QI.T).tocoo(), self.perm_n_r1)
+        hV = self._mu * (QI.T @ dvU2 @ QI)
+        hQ = self._mu * (IV.T @ dvU2 @ IV)
+        hQV = sps.kron(-U1, self.E) + (QI.T @ dvU2 @ IV)
+        hQV *= self._mu
 
-        hQ = self._mu * \
-            sps.kron(self.I_r, Vhat.T) @ dvU2 @ sps.kron(self.I_r, Vhat)
-
-        hQV = self._mu * (sps.kron(-U1, self.E) + coo_perm_col(
-            sps.kron(self.I_n, Qhat, 'coo'), self.perm_r_n) @ dvU2 @ IV)
-        
-        return (QU1, VU1), (J1v, J4q), (hV, hQ, hQV)
-
-    def _set_orthogonal_hess(self):
-        """
-        Hessian of the orthogonality constraint
-        """
-        @jax.jit
-        def _orthogonal_grad(q):
-            q_mat = q.reshape(self._r, self._r).T
-
-            return self._symbasis @ jnp.kron(jnp.eye(self._r), q_mat.T)
-
-        return jax.jacrev(_orthogonal_grad)
+        return (hV, hQ, hQV)
 
     def _lagrangian_sub_problem(
         self, X, R, beta, kappa, fx_curr, maxinner
     ):
 
         # compute gradient/Jacobian
-        g, J, H = self._saddle_point_jacobian_and_hess(X[0], X[1])
+        g, J, Aux = self._saddle_point_jacobian(X[0], X[1])
+        H = self._saddle_point_hessian(X[0], X[1], Aux)
         d = -jnp.concatenate((2. * R.flatten('F'),
                               g[0].flatten('F'),
                               g[1].flatten('F')))
@@ -353,6 +348,7 @@ class KmeansTR():
 
         return X_prop, fX_prop, norm_grad, beta, j + 1
 
+    @partial(jax.jit, static_argnums=(0, ))
     def _reconstruct_mat(self, x):
         r_size = self.r_size
         v_size = self.v_size

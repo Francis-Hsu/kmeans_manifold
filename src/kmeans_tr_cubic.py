@@ -289,8 +289,10 @@ class KmeansTRCubic():
         hQ = self._mu * \
             sps.kron(self.I_r, Vhat.T) @ dvU2 @ sps.kron(self.I_r, Vhat)
 
-        hQV = self._mu * (sps.kron(-U1, self.E) + coo_perm_col(
-            sps.kron(self.I_n, Qhat, 'coo'), self.perm_r_n) @ dvU2 @ IV)
+        hQV = self._mu * sps.kron(-U1, self.E)
+        hQV += self._mu * \
+            coo_perm_col(sps.kron(self.I_n, Qhat, 'coo'),
+                         self.perm_r_n) @ dvU2 @ IV
 
         return (QU1, VU1), (J1v, J4q), (hV, hQ, hQV)
 
