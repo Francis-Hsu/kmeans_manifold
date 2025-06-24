@@ -16,7 +16,6 @@ def orthogonal_hess(r):
     Compute Hessian of the orthogonality constraint
     """
     I = np.eye(r)
-    sqrt2 = 2 ** 0.5
 
     row_idx = []
     col_idx = []
@@ -29,17 +28,18 @@ def orthogonal_hess(r):
             if i == j:
                 svec_factor.append(1)
             else:
-                svec_factor.append(sqrt2)
+                svec_factor.append(2. ** 0.5)
 
-    EE = np.einsum('ij, ik->ijk', I[row_idx, :], I[:, col_idx].T)
-    EE *= np.array(svec_factor)[:, None, None]
+    ee = np.einsum('ij, ik->ijk', I[row_idx, :], I[:, col_idx].T)
+    ee *= np.array(svec_factor)[:, None, None]
 
-    return np.kron(EE, I) + np.kron(EE.transpose(0, 2, 1), I)
+    return np.kron(ee, I) + np.kron(ee.transpose(0, 2, 1), I)
 
 
 class KmeansCR():
     def __init__(
         self,
+        n_clusters=None,
         max_iterations: int = 1000,
         min_gradient_norm: float = 1e-6,
         verbosity: int = 2,
@@ -50,13 +50,13 @@ class KmeansCR():
         self._verbosity = verbosity
         self._log_verbosity = log_verbosity
         self._log = None
+        self._sqrtK1 = (n_clusters - 1) ** 0.5
 
     def run(
         self,
         data,
         rank,
-        clusters,
-        beta=0.1,
+        beta=None,
         kappa=(2.0, 1.5),
         mu=1.0,
         initial_point=None,
@@ -71,9 +71,10 @@ class KmeansCR():
         self._n_root = n ** 0.5
         self._r = r
         self._d = d
-        self._sqrtK1 = (clusters - 1) ** 0.5
-        self._n_q_const = r * (r + 1) // 2
-        self._n_const = int((d + 1) * (r - 1) + self._n_q_const + 1)
+
+        # number of constraints
+        self._num_qconst = r * (r + 1) // 2
+        self._num_const = int((d + 1) * (r - 1) + self._num_qconst + 1)
 
         # number of variables
         self.v_size = n * (r - 1)
@@ -99,6 +100,9 @@ class KmeansCR():
         self._symbasis = 2. * symbasis(self._r).T
         self.hOrth = orthogonal_hess(r)
         self.XI = (2. ** .5) * np.kron(data, np.eye(r - 1))
+        self.diag_const = np.concatenate((np.ones(r ** 2),
+                                          np.zeros(r + self._num_qconst + self.r_size)))
+        self.diag_size = int(r ** 2 + r + self._num_qconst + self.r_size)
 
         # Jacobian building blocks
         I_r1 = np.eye(r - 1)
@@ -106,18 +110,17 @@ class KmeansCR():
         self.J1q = np.zeros((1, self.q_size))
         self.J2q = np.zeros((r - 1, self.q_size))
         self.J2v = np.kron(I_r1, np.ones((1, n)))[:, perm_r1_n]
-        self.J3v = np.zeros((self._n_q_const, self.v_size))
-
-        # create cost function
-        self._cost = self._create_cost()
+        self.J3v = np.zeros((self._num_qconst, self.v_size))
 
         if maxinner is None:
-            maxinner = int(n // r)
+            self._maxinner = int(n // r)
+        else:
+            self._maxinner = maxinner
 
-        # V, Q, R variables
+        # V, Q variables
         X = initial_point
 
-        ## Initializations ##
+        ### Initializations ###
         start_time = time.time()
 
         # Number of outer (TR) iterations. The semantic is that `iteration`
@@ -125,9 +128,10 @@ class KmeansCR():
         iteration = 0
 
         # Initialize solution and companion measures: f(x)
-        fX = self._cost(X[0], X[1])
+        self._loss, self._pen = self._cost(X[0], X[1])
+        self._fx = self._loss + self._pen
 
-        # ** Display:
+        # Display:
         if self._verbosity == 1:
             print("Optimizing...")
         if self._verbosity >= 2:
@@ -136,9 +140,10 @@ class KmeansCR():
                 columns=[
                     ("Iteration", f"{iteration_format_length}d"),
                     ("Inner", "5d"),
-                    ("beta", "9.2f"),
-                    ("Cost", "+.6e"),
-                    ("Gradient norm", ".6e"),
+                    ("beta", "+.2e"),
+                    ("Loss", "+.5e"),
+                    ("Log-barrier", "+.5e"),
+                    ("Gradient norm", ".5e")
                 ]
             )
         else:
@@ -147,51 +152,49 @@ class KmeansCR():
         column_printer.print_header()
 
         self._initialize_log()
-        beta_curr = self._beta
         while True:
             iteration += 1
 
             # **********************
             # ** Solve Subproblem **
             # **********************
-            X_prop, fX_prop, norm_grad, beta, numit = self._lagrangian_sub_problem(
-                X,
-                beta_curr,
-                self._kappa,
-                fX,
-                maxinner
-            )
+            X_prop, loss_prop, pen_prop, norm_grad, numit = self._lagrangian_sub_problem(
+                X)
 
-            beta_curr = beta
-
-            # ** Display:
-            column_printer.print_row([iteration, numit, beta, fX, norm_grad])
+            # Display:
+            column_printer.print_row(
+                [iteration, numit, self._beta, self._loss, self._pen, norm_grad])
 
             self._add_log_entry(
                 iteration=iteration,
-                cost=fX,
+                cost=self._fx,
                 gradient_norm=norm_grad,
                 num_inner=numit,
-                beta=beta
+                beta=self._beta
             )
 
             # Check if the update had failed
-            model_decreased = fX_prop < fX
+            model_decreased = (loss_prop + pen_prop) < self._fx
             if not model_decreased:
                 print("model did not decrease, stopped after "
                       f"{time.time() - start_time:.2f} seconds."
                       )
-                return {
+                opt_res = {
                     "time": time.time() - start_time,
                     "log": self._log,
-                    "point": X_prop,
-                    "cost": fX,
+                    "point": X,
+                    "cost": self._fx,
                     "gradient_norm": norm_grad,
                     "iterations": iteration
                 }
+                self._cleanup()
+
+                return opt_res
             else:
                 X = X_prop
-                fX = fX_prop
+                self._loss = loss_prop
+                self._pen = pen_prop
+                self._fx = self._loss + self._pen
 
             # ** CHECK STOPPING criteria
             run_time = time.time() - start_time
@@ -217,23 +220,28 @@ class KmeansCR():
             "time": time.time() - start_time,
             "log": self._log,
             "point": X,
-            "cost": fX,
+            "cost": self._fx,
             "gradient_norm": norm_grad,
             "iterations": iteration
         }
+        self._cleanup()
+
         return opt_res
 
-    def _create_cost(self):
-        def _cost(V, Q):
-            U = V @ Q[1:, :] + Q[0, :] / (self._n ** 0.5)
+    def _reconstruct_mat(self, v, q):
+        v_mat = v.reshape(self._n, self._r - 1)
+        q_mat = q.reshape(self._r, self._r, order='F')
 
-            F1 = -(self._D.dot(V) ** 2.).sum()
-            with np.errstate(invalid='ignore'):
-                F2 = -self._mu * np.log(U).sum()
+        return v_mat, q_mat
 
-            return F1 + F2
+    def _cost(self, V, Q):
+        U = V @ Q[1:, :] + Q[0, :] / (self._n ** 0.5)
 
-        return _cost
+        F1 = -(self._D.dot(V) ** 2.).sum()
+        with np.errstate(invalid='ignore'):
+            F2 = -self._mu * np.log(U).sum()
+
+        return F1, F2
 
     def _retraction(self, X, U):
         # retract V
@@ -248,7 +256,7 @@ class KmeansCR():
         # Compute signs or unit-modulus phase of entries of diagonal of r.
         s = np.diagonal(r).copy()
         s = np.where(s == 0, 1, s)
-        s = s / np.abs(s)
+        s /= np.abs(s)
 
         s = np.expand_dims(s, axis=-1)
         Q = q * s.T
@@ -262,15 +270,15 @@ class KmeansCR():
         Qhat = Q[1:, :]
 
         U = V @ Qhat + Q[0, :] / self._n_root
-        U1 = np.power(U, -1)
-        U2 = np.power(U.ravel('F'), -2)
+        U1 = np.power(U, -1.)
+        U2 = np.power(U1, 2.).ravel('F')
 
-        QU1 = self._mu * (Q[1:, :] @ U1.T).flatten('F')
-        QU1 += 2. * (self._D.T @ self._D.dot(V)).flatten()
-        VU1 = (np.vstack((U1.sum(axis=0) / self._n_root, V.T @ U1))).flatten('F')
+        QU1 = self._mu * (Q[1:, :] @ U1.T).ravel('F')
+        QU1 += 2. * (self._D.T @ self._D.dot(V)).ravel()
+        VU1 = (np.vstack((U1.sum(axis=0) / self._n_root, V.T @ U1))).ravel('F')
         VU1 *= self._mu
 
-        J1v = 2. * V.flatten()
+        J1v = 2. * V.ravel()
         J3q = self._symbasis @ np.kron(np.eye(self._r), Q.T)
 
         return (QU1, VU1), (J1v, J3q), (U1, U2)
@@ -281,21 +289,21 @@ class KmeansCR():
         """
         Qhat = Q[1:, :]
         Vhat = np.pad(V, ((0, 0), (1, 0)), constant_values=1. / self._n_root)
-
         U1, U2 = Aux
-        dvU2 = sps.diags_array(U2.tolist(), offsets=0)
 
         QI = coo_perm_col(sps.kron(Qhat.T, self.I_n), self.perm_n_r1)
         IV = sps.kron(self.I_r, Vhat)
+        U2QI = (QI.T).multiply(U2).T
+        U2IV = (IV.T).multiply(U2).T
 
-        hV = self._mu * (QI.T @ dvU2 @ QI)
-        hQ = self._mu * (IV.T @ dvU2 @ IV)
-        hVQ = sps.kron(-U1, self.E) + (QI.T @ dvU2 @ IV)
+        hV = self._mu * (QI.T @ U2QI)
+        hQ = self._mu * (IV.T @ U2IV)
+        hVQ = sps.kron(-U1, self.E) + (QI.T @ U2IV)
         hVQ *= self._mu
 
         return (hV.tocsc(), hQ.tocsc(), hVQ.todense())
 
-    def _lagrangian_sub_problem(self, X, beta, kappa, fx_curr, maxinner):
+    def _lagrangian_sub_problem(self, X):
         # compute gradient/Jacobian/Hessian
         g, Jacob, Aux = self._saddle_point_jacobian(X[0], X[1])
         hV, hQ, hVQ = self._saddle_point_hessian(X[0], X[1], Aux)
@@ -308,61 +316,64 @@ class KmeansCR():
         lam, norm_grad = np.linalg.lstsq(J, d)[0:2]
         norm_grad = norm_grad.item() ** 0.5
 
-        # compute linear coefficients
+        # compute the linear coefficients
         G = J.dot(lam) - d
 
-        # adding Hessian from constraints
-        hOrth = np.einsum('i, ijk->jk', lam[-self._n_q_const:], self.hOrth)
+        # adding Hessian from the constraints
+        hOrth = np.einsum('i, ijk->jk', lam[-self._num_qconst:], self.hOrth)
         hV += lam[0] * 2. * self.I_n_r1
         hQ += sps.csr_array(hOrth)
 
-        # matrix blocks
+        # prepare matrix blocks
         Gv = -G[:self.v_size]
         Gq = -G[self.v_size:(self.v_size + self.q_size)]
         Jv = J[:self.v_size]
         Jq = J[self.v_size:(self.v_size + self.q_size)]
         K12 = np.block([hVQ, Jv, self.XI])
+        B = np.pad(Gq, (0, self._num_const))
 
-        # save diagonal elements
+        # blocks for computing the Schur complement
+        K22 = sps.block_array([[hQ, Jq, None],
+                               [Jq.T, None, None],
+                               [None, None, self.I_d_r1]]).todense()
+
+        # save the diagonal elements
+        beta = self._beta
         hV_diag = hV.diagonal().copy()
-        hQ_diag = hQ.diagonal().copy()
-
-        B = np.pad(Gq, (0, self._n_const))
-        for j in range(int(maxinner)):
+        K22_diag = K22.diagonal().copy()
+        for j in range(int(self._maxinner)):
             # cubic regularization
             hV.setdiag(hV_diag + beta)
-            hQ.setdiag(hQ_diag + beta)
+            np.fill_diagonal(K22, K22_diag + beta * self.diag_const)
 
-            # Schur complement
-            K22 = sps.block_array([[hQ, Jq, None],
-                                   [Jq.T, None, None],
-                                   [None, None, self.I_d_r1]]).todense()
+            # compute the Schur complement
             S = K22 - K12.T @ sps.linalg.spsolve(hV, K12)
 
-            # solve for proposals
+            # solve for the tangents
             Q_prop = np.linalg.solve(S, B - K12.T @ sps.linalg.spsolve(hV, Gv))
             V_prop = sps.linalg.spsolve(hV, Gv - K12 @ Q_prop)
+            Q_prop = Q_prop[:self.q_size]
 
-            # retract solution proposal
-            V_prop, Q_prop = self._reconstruct_mat(
-                V_prop, Q_prop[:self.q_size])
+            # sufficient decrease
+            # gp = V_prop.dot(Gv) + Q_prop.dot(Gq)
+            # gp *= 1e-4
+
+            # retract the tangents
+            V_prop, Q_prop = self._reconstruct_mat(V_prop, Q_prop)
             V_prop, Q_prop = self._retraction(X, (V_prop, Q_prop))
 
             # check new solution
-            fX_prop = self._cost(V_prop, Q_prop)
-            if fX_prop > fx_curr or np.isnan(fX_prop):
-                beta *= kappa[1]
+            loss_prop, pen_prop = self._cost(V_prop, Q_prop)
+            f_prop = loss_prop + pen_prop
+            if f_prop > self._fx or np.isnan(f_prop):
+                beta *= self._kappa[1]
             else:
-                beta /= kappa[0]
+                beta /= self._kappa[0]
                 break
 
-        return (V_prop, Q_prop), fX_prop, norm_grad, beta, j + 1
+        self._beta = beta
 
-    def _reconstruct_mat(self, v, q):
-        v_mat = v.reshape(self._n, self._r - 1)
-        q_mat = q.reshape(self._r, self._r, order='F')
-
-        return v_mat, q_mat
+        return (V_prop, Q_prop), loss_prop, pen_prop, norm_grad, j + 1
 
     def _initialize_log(self):
         self._log = {
@@ -384,3 +395,16 @@ class KmeansCR():
         self._log["iterations"]["cost"].append(cost)
         for key, value in kwargs.items():
             self._log["iterations"][key].append(value)
+
+    def _cleanup(self, ):
+        attr_list = ['_sqrtK1', '_n_root',
+                     '_num_qconst', '_num_const',
+                     'v_size', 'r_size', 'q_size', '_D',
+                     'E', 'I_n', 'I_r', 'I_n_r1', 'I_d_r1',
+                     'perm_n_r1', '_symbasis', 'hOrth', 'XI', 'diag_const', 'diag_size',
+                     'J1q', 'J2q', 'J2v', 'J3v']
+
+        for attr in attr_list:
+            delattr(self, attr)
+
+        return
