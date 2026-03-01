@@ -22,13 +22,16 @@ def interior_point_repeat(n, K, r):
 
 
 def interior_point_rotate(n, K, r, seed=None):
+    # Random generator
+    rng = np.random.default_rng(seed=seed)
+
     # Cycle through points on the standard basis
     U0 = np.zeros((n, r))
     U0[range(n), [m % r for m in range(n)]] = 1
+    rng.shuffle(U0)
 
     # Construct rotation to put the standard simplical cone from its axis
     # at [1,1,...,1] to [1,0,...,0]
-    rng = np.random.default_rng(seed=seed)
     Q0 = np.hstack((np.ones(shape=(r, 1)),
                     rng.normal(size=(r, r - 1))))
     Q0, _ = np.linalg.qr(Q0)

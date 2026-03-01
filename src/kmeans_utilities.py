@@ -61,7 +61,8 @@ def coo_perm_col(A, perm):
     return A_perm
 
 
-def error_rate_perm(unique_label, pred_label, true_label):
+def error_rate_perm(pred_label, true_label):
+    unique_label = np.unique(true_label)
     n = true_label.size
     label_perm = []
     err_rate = []
